@@ -1728,9 +1728,7 @@ fn migrate_plays(conn: &mut Connection) -> rusqlite::Result<()> {
 fn migrate_secrets_at_rest(conn: &Connection) {
     for key in crate::secrets::SECRET_SETTINGS {
         let sql = "SELECT value FROM settings WHERE key = ?1";
-        let Ok(raw) = conn.query_row(sql, [key], |r| r.get::<_, String>(0)) else {
-            continue;
-        };
+        let Ok(raw) = conn.query_row(sql, [key], |r| r.get::<_, String>(0)) else { continue };
         if raw.is_empty() || crate::secrets::is_protected(&raw) {
             continue;
         }
