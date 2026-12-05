@@ -29,7 +29,8 @@
 | **4. Privacidade nas letras** | `src-tauri/src/lyrics.rs`, `src-tauri/src/commands.rs` | Apenas `youtube` ativo por padrão em `provider_order`; `lyrics.limusic.app`, NetEase, QQ, Kugou, Unison, LyricsPlus, Lrc.Red e LRCLIB exigem opt-in. `send_hint` bloqueado por padrão (`lyrics_send_hints`). |
 | **5. CSP restritiva na UI** | `ui/src/app.html` | `<meta http-equiv="Content-Security-Policy">` restritiva (bloqueia scripts externos/`eval`/`<object>`/`form-action` e egress direto da WebView). `tauri.conf.json` mantém `"csp": null` para a WebView oculta `limusicharness://`. |
 | **6. Registro de cifras** | `src-tauri/src/cipher/config.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/commands.rs` | Toggle `cipher_remote_registry` (default `true`), timeout de 15s e teto de 512 KiB ao baixar de `faraday`/`zemer-cipher`. |
-| **7. Build pessoal Windows** | `.github/workflows/windows-personal-build.yml` (novo) | Workflow `workflow_dispatch` (`permissions: contents: read`), sem precisar de `TAURI_SIGNING_PRIVATE_KEY`, gera artefato `limusic-personal-windows-x64` (`*-setup.exe`). |
+| **7. Build pessoal Windows** | `.github/workflows/windows-personal-build.yml` (novo) | Workflow `workflow_dispatch` (`permissions: contents: read`), sem precisar de `TAURI_SIGNING_PRIVATE_KEY`, gera artefato `limusic-personal-windows-x64` (`*-setup.exe` + `SHA256SUMS.txt`). |
+| **8. Auditoria de dependências (CI)** | `.github/workflows/security-audit.yml` (novo), `.github/workflows/windows-personal-build.yml` | Auditoria semanal e por alteração de lockfile (`cargo audit` + `pnpm audit --audit-level=high`), além de checksum `SHA256SUMS.txt` anexado ao instalador Windows. |
 
 ## 4. Novas chaves em `UI_SETTINGS` (`src-tauri/src/commands.rs`, 37 itens)
 - `keep_login_webview_session` (default off — manter sessão Google na `EBWebView` após login)
@@ -37,7 +38,7 @@
 - `cipher_remote_registry` (default on — atualizar tabela de cifras de `faraday`/`zemer-cipher`)
 
 ## 5. Verificação e Comandos Úteis
-- **CI validado:** no commit `7c7d4e98` (run `47572542362`), `rustfmt`, `ui` (`svelte-check` + 36 checks), `windows` (MSVC + DPAPI + import table) e `macos` passaram; `test` (`cargo test --all` Linux) passou no commit `9b4a2cf4` (run `47570700930`).
+- **CI validado:** no commit `242491e1` (run `47573611942`), `rustfmt`, `ui`, `macos` e `test` (`cargo test --all` Linux) passaram; no commit `7c7d4e98` (run `47572542362`), `windows` (MSVC + DPAPI + import table) passou. Nota: o teste do upstream `crates/player` (`transition_tests::manual_crossfade_survives_a_second_skip`) pode falhar esporadicamente no CI por timeout de timing (`timed out: second fade`) sob carga paralela — basta usar **Re-run failed jobs**.
 - **Gerar instalador `.exe`:** GitHub → **Actions** → **Windows personal build** → **Run workflow** → baixar artefato `limusic-personal-windows-x64`.
 - **Atualizar com o upstream (`SimoHypers/limusic`):**
   ```powershell
@@ -49,3 +50,9 @@
 - Acesso à API InnerTube sem anúncios continua fora dos Termos de Serviço do YouTube (recomendado usar sem login ou com conta Google secundária).
 - Executáveis gerados no GitHub Actions não possuem certificado Authenticode pago (SmartScreen pode alertar na primeira execução).
 - DPAPI protege contra roubo offline do `limusic.sqlite`, mas não impede leitura por malware executando sob o mesmo usuário Windows.
+
+## 7. Roadmap / Próximos Passos
+- **Fase 1 (Próximo passo recomendado):** Gerar e testar o instalador via **Actions → Windows personal build** (smoke test de CSP em `ui/src/app.html`, registros `dpapi:v1:` no `limusic.sqlite`, limpeza da `EBWebView` no `sign_out` e letras apenas via `youtube` por padrão).
+- **Fase 2 (Concluída):** `.github/workflows/security-audit.yml` (`cargo audit` + `pnpm audit --audit-level=high`) e `SHA256SUMS.txt` no artefato Windows. *(Opcional futuro: espelhar `libmpv-2` no próprio fork e auditar verificação de hash em `karaoke_runtime.rs`.)*
+- **Fase 3 (Hardening complementar opcional):** Redação de `dpapi:v1:` e tokens em `src-tauri/src/diagnostics.rs`, auditoria de opt-in em `listentogether.rs` / `discord.rs` / scrobblers, e revisão periódica de `src-tauri/tauri.conf.json` + `src-tauri/capabilities/default.json`.
+- **Fase 4 (Ergonomia e manutenção):** Toggles opcionais na UI de Configurações para as novas chaves e rotina de `git rebase` com `SimoHypers/limusic`.
