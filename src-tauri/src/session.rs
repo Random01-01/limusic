@@ -87,6 +87,11 @@ pub fn open_login(app: AppHandle, state: Arc<AppState>, add_account: bool) {
                                 let _ = app.emit("login-error", e);
                             }
                         }
+                        if state.db.get_setting("keep_login_webview_session").as_deref()
+                            != Some("true")
+                        {
+                            clear_webview_session(&app);
+                        }
                         close_login(&app);
                         return;
                     }
@@ -181,6 +186,9 @@ fn no_webgl(win: &tauri::WebviewWindow) {
 /// Nothing is emitted on failure: the user is already looking at "sign in again", and a webview
 /// session that has genuinely expired leaves them exactly where they were.
 pub async fn refresh_session(app: AppHandle, state: Arc<AppState>) {
+    if state.db.get_setting("keep_login_webview_session").as_deref() != Some("true") {
+        return;
+    }
     if !state.it.is_logged_in() || !claim_refresh() {
         return;
     }
@@ -296,7 +304,16 @@ fn claim_refresh() -> bool {
 ///
 /// Errors instead of carrying on: a half-cleared store leaves the old Google session in place and
 /// the sign-in lands on the wrong account, which is exactly what this exists to prevent.
-fn clear_google_webview_cookies(app: &AppHandle) -> Result<(), String> {
+pub(crate) fn clear_webview_session(app: &AppHandle) {
+    let app2 = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Err(e) = clear_google_webview_cookies(&app2) {
+            tracing::debug!(error = %e, "could not clear webview Google session");
+        }
+    });
+}
+
+pub(crate) fn clear_google_webview_cookies(app: &AppHandle) -> Result<(), String> {
     let wv = app.get_webview_window("main").ok_or("main window missing")?;
     let cookies = wv.cookies().map_err(|e| e.to_string())?;
     let mut cleared = 0;

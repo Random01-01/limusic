@@ -389,7 +389,8 @@ impl Db {
             .query_row("SELECT value FROM settings WHERE key = 'session_cookie'", [], |r| {
                 r.get::<_, String>(0)
             })
-            .ok();
+            .ok()
+            .and_then(|raw| crate::secrets::unprotect(&raw));
         if let (Some(cookie), Some(id)) =
             (legacy_cookie.as_deref(), legacy_cookie.as_deref().and_then(account_key))
         {
@@ -400,13 +401,14 @@ impl Db {
                     conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
                         .ok()
                 };
+                let protected_cookie = crate::secrets::protect(cookie);
                 let _ = conn.execute(
                     "INSERT OR IGNORE INTO accounts(id, session_cookie, data_sync_id, \
                      selected_identity_json, account_json, visitor_data, added_at) \
                      VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     rusqlite::params![
                         id,
-                        cookie,
+                        protected_cookie,
                         get("data_sync_id"),
                         get("selected_identity_json"),
                         get("account_json"),
@@ -433,7 +435,11 @@ impl Db {
                 if let Ok(rows) = stmt.query_map([], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
                 }) {
-                    found.extend(rows.flatten());
+                    for (id, raw_cookie, added_at) in rows.flatten() {
+                        if let Some(cookie) = crate::secrets::unprotect(&raw_cookie) {
+                            found.push((id, cookie, added_at));
+                        }
+                    }
                 }
             }
             found
@@ -476,6 +482,7 @@ impl Db {
                 let _ = tx.commit();
             }
         }
+        migrate_secrets_at_rest(&conn);
         Ok(Db(Mutex::new(conn)))
     }
 
@@ -483,15 +490,26 @@ impl Db {
 
     pub fn get_setting(&self, key: &str) -> Option<String> {
         let conn = self.0.lock().unwrap();
-        conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok()
+        let raw: Option<String> =
+            conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok();
+        if crate::secrets::is_secret_key(key) {
+            raw.and_then(|v| crate::secrets::unprotect(&v))
+        } else {
+            raw
+        }
     }
 
     pub fn set_setting(&self, key: &str, value: &str) {
         let conn = self.0.lock().unwrap();
+        let stored = if crate::secrets::is_secret_key(key) {
+            std::borrow::Cow::Owned(crate::secrets::protect(value))
+        } else {
+            std::borrow::Cow::Borrowed(value)
+        };
         let _ = conn.execute(
             "INSERT INTO settings(key, value) VALUES(?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [key, value],
+            [key, stored.as_ref()],
         );
     }
 
@@ -524,11 +542,12 @@ impl Db {
         account_json: &str,
     ) -> rusqlite::Result<()> {
         let mut conn = self.0.lock().unwrap();
+        let protected_cookie = crate::secrets::protect(session_cookie);
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO settings(key, value) VALUES('session_cookie', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [session_cookie],
+            [&protected_cookie],
         )?;
         tx.execute(
             "INSERT INTO settings(key, value) VALUES('selected_identity_json', ?1)
@@ -562,11 +581,12 @@ impl Db {
         account_id: Option<&str>,
     ) -> rusqlite::Result<()> {
         let mut conn = self.0.lock().unwrap();
+        let protected_cookie = crate::secrets::protect(session_cookie);
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO settings(key, value) VALUES('session_cookie', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [session_cookie],
+            [&protected_cookie],
         )?;
         for key in ["selected_identity_json", "data_sync_id", "account_json"] {
             tx.execute("DELETE FROM settings WHERE key = ?1", [key])?;
@@ -603,6 +623,7 @@ impl Db {
     /// re-login refreshes the cookie and identity, not the account's place in the list order.
     pub fn upsert_account(&self, account: &StoredAccount) -> rusqlite::Result<()> {
         let conn = self.0.lock().unwrap();
+        let protected_cookie = crate::secrets::protect(&account.session_cookie);
         conn.execute(
             "INSERT INTO accounts(id, session_cookie, data_sync_id, selected_identity_json, \
              account_json, visitor_data, added_at) \
@@ -615,7 +636,7 @@ impl Db {
                 visitor_data = excluded.visitor_data",
             rusqlite::params![
                 account.id,
-                account.session_cookie,
+                protected_cookie,
                 account.data_sync_id,
                 account.selected_identity_json,
                 account.account_json,
@@ -636,9 +657,10 @@ impl Db {
              visitor_data, added_at FROM accounts ORDER BY added_at, id",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| {
+                let raw_cookie: String = r.get(1)?;
                 Ok(StoredAccount {
                     id: r.get(0)?,
-                    session_cookie: r.get(1)?,
+                    session_cookie: crate::secrets::unprotect(&raw_cookie).unwrap_or_default(),
                     data_sync_id: r.get(2)?,
                     selected_identity_json: r.get(3)?,
                     account_json: r.get(4)?,
@@ -660,9 +682,10 @@ impl Db {
              visitor_data, added_at FROM accounts WHERE id = ?1",
             [id],
             |r| {
+                let raw_cookie: String = r.get(1)?;
                 Ok(StoredAccount {
                     id: r.get(0)?,
-                    session_cookie: r.get(1)?,
+                    session_cookie: crate::secrets::unprotect(&raw_cookie).unwrap_or_default(),
                     data_sync_id: r.get(2)?,
                     selected_identity_json: r.get(3)?,
                     account_json: r.get(4)?,
@@ -679,8 +702,11 @@ impl Db {
     /// flight), which is what should happen.
     pub fn update_account_cookie(&self, id: &str, session_cookie: &str) {
         let conn = self.0.lock().unwrap();
-        let _ = conn
-            .execute("UPDATE accounts SET session_cookie = ?1 WHERE id = ?2", [session_cookie, id]);
+        let protected_cookie = crate::secrets::protect(session_cookie);
+        let _ = conn.execute(
+            "UPDATE accounts SET session_cookie = ?1 WHERE id = ?2",
+            [protected_cookie.as_str(), id],
+        );
     }
 
     /// Delete a saved account row. Whether removing it signs the app out is the caller's decision
@@ -696,11 +722,12 @@ impl Db {
     /// Clears `account_selection_pending`: a completed account needs no channel pick.
     pub fn restore_account(&self, account: &StoredAccount) -> rusqlite::Result<()> {
         let mut conn = self.0.lock().unwrap();
+        let protected_cookie = crate::secrets::protect(&account.session_cookie);
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO settings(key, value) VALUES('session_cookie', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [&account.session_cookie],
+            [&protected_cookie],
         )?;
         for (key, value) in [
             ("data_sync_id", account.data_sync_id.as_deref()),
@@ -1694,6 +1721,57 @@ fn migrate_plays(conn: &mut Connection) -> rusqlite::Result<()> {
     }
     Ok(())
 }
+
+/// Upgrade any pre-existing plaintext credentials in `settings` and `accounts` to Windows DPAPI
+/// ciphertext on first open.
+#[cfg(windows)]
+fn migrate_secrets_at_rest(conn: &Connection) {
+    for key in crate::secrets::SECRET_SETTINGS {
+        let Ok(raw) =
+            conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get::<_, String>(0)
+            })
+        else {
+            continue;
+        };
+        if raw.is_empty() || crate::secrets::is_protected(&raw) {
+            continue;
+        }
+        let protected = crate::secrets::protect(&raw);
+        if !protected.is_empty() {
+            let _ = conn.execute(
+                "UPDATE settings SET value = ?1 WHERE key = ?2",
+                [protected.as_str(), key],
+            );
+        }
+    }
+    let rows: Vec<(String, String)> = {
+        let mut found = Vec::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT id, session_cookie FROM accounts") {
+            if let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                found.extend(rows.flatten());
+            }
+        }
+        found
+    };
+    for (id, raw) in rows {
+        if raw.is_empty() || crate::secrets::is_protected(&raw) {
+            continue;
+        }
+        let protected = crate::secrets::protect(&raw);
+        if !protected.is_empty() {
+            let _ = conn.execute(
+                "UPDATE accounts SET session_cookie = ?1 WHERE id = ?2",
+                [protected.as_str(), id.as_str()],
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn migrate_secrets_at_rest(_conn: &Connection) {}
 
 /// The raw material of the stats page, as [`Db::listening`] reads it. `stats.rs` shapes it.
 #[derive(Debug, Default)]
@@ -2931,6 +3009,55 @@ mod tests {
         assert_eq!(d.get_setting("selected_identity_json"), None);
         assert_eq!(d.get_setting("data_sync_id"), None);
         assert_eq!(d.get_setting("account_json"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sensitive_settings_and_accounts_are_dpapi_encrypted_at_rest() {
+        let d = db();
+        d.set_setting("session_cookie", "SAPISID=secret123; SID=abc");
+        d.set_setting("lastfm_session_key", "lfm-secret-999");
+        let acc = StoredAccount {
+            id: "ga-test".into(),
+            session_cookie: "SAPISID=secret123; SID=abc".into(),
+            data_sync_id: None,
+            selected_identity_json: None,
+            account_json: None,
+            visitor_data: None,
+            added_at: 1,
+        };
+        d.upsert_account(&acc).unwrap();
+
+        {
+            let conn = d.0.lock().unwrap();
+            let raw_setting: String = conn
+                .query_row("SELECT value FROM settings WHERE key = 'session_cookie'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let raw_lfm: String = conn
+                .query_row("SELECT value FROM settings WHERE key = 'lastfm_session_key'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let raw_acc: String = conn
+                .query_row("SELECT session_cookie FROM accounts WHERE id = 'ga-test'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            for raw in [&raw_setting, &raw_lfm, &raw_acc] {
+                assert!(crate::secrets::is_protected(raw), "expected dpapi prefix: {raw}");
+                assert!(!raw.contains("secret123"));
+                assert!(!raw.contains("lfm-secret-999"));
+            }
+        }
+
+        assert_eq!(d.get_setting("session_cookie").as_deref(), Some("SAPISID=secret123; SID=abc"));
+        assert_eq!(d.get_setting("lastfm_session_key").as_deref(), Some("lfm-secret-999"));
+        assert_eq!(
+            d.get_account("ga-test").unwrap().session_cookie,
+            "SAPISID=secret123; SID=abc"
+        );
     }
 }
 

@@ -1243,12 +1243,20 @@ impl AppState {
         }
     }
 
-    /// Sign out: drop to guest. The saved row stays, so the account is still listed and one click
-    /// from coming back. Deleting the credentials is `remove_google_account`, which the menu offers
-    /// as its own action behind a confirm.
+    /// Sign out: drop to guest and purge the active account's stored credentials from SQLite
+    /// and the login WebView.
     pub async fn sign_out(&self) {
         let _turn = self.auth.lock().await;
+        let active_id = self
+            .it
+            .cookie()
+            .and_then(|cookie| crate::db::account_key(&cookie))
+            .or_else(|| self.db.get_setting("active_account"));
+        if let Some(id) = active_id {
+            self.db.remove_account(&id);
+        }
         self.clear_session();
+        crate::session::clear_webview_session(&self.app);
     }
 
     /// Saved Google accounts for the account menu. Display fields only: cookies, delegated ids and
@@ -1365,6 +1373,7 @@ impl AppState {
         self.db.remove_account(id);
         if active {
             self.clear_session();
+            crate::session::clear_webview_session(&self.app);
         }
     }
 
