@@ -39,10 +39,7 @@ pub fn protect(plaintext: &str) -> String {
                 format!("{DPAPI_PREFIX}{encoded}")
             }
             Err(err) => {
-                tracing::error!(
-                    error = err,
-                    "DPAPI encrypt failed; refusing plaintext secret write"
-                );
+                tracing::error!(error = err, "DPAPI encrypt failed; refusing plaintext write");
                 String::new()
             }
         }

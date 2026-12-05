@@ -1247,11 +1247,8 @@ impl AppState {
     /// and the login WebView.
     pub async fn sign_out(&self) {
         let _turn = self.auth.lock().await;
-        let active_id = self
-            .it
-            .cookie()
-            .and_then(|cookie| crate::db::account_key(&cookie))
-            .or_else(|| self.db.get_setting("active_account"));
+        let cookie_id = self.it.cookie().and_then(|c| crate::db::account_key(&c));
+        let active_id = cookie_id.or_else(|| self.db.get_setting("active_account"));
         if let Some(id) = active_id {
             self.db.remove_account(&id);
         }

@@ -3033,18 +3033,14 @@ mod tests {
             assert!(hint_due(&lyrics(p, true), true, true, &plain), "{p}");
             assert!(!hint_due(&lyrics(p, true), true, false, &plain), "opt-out by default: {p}");
         }
-        assert!(
-            !hint_due(&lyrics("lrcred", true), true, true, &plain),
-            "its terms want a link back"
-        );
+        let terms = "its terms want a link back";
+        assert!(!hint_due(&lyrics("lrcred", true), true, true, &plain), "{terms}");
         assert!(!hint_due(&lyrics("lrclib", true), true, true, &plain));
         assert!(!hint_due(&lyrics("limusic", true), true, true, &plain), "its own answer");
         assert!(!hint_due(&lyrics("unison", false), true, true, &plain), "no words");
         assert!(!hint_due(&lyrics("unison", true), false, true, &plain), "Limusic switched off");
-        assert!(
-            !hint_due(&lyrics("unison", true), true, true, &req("FkxEE7wZ83c", true)),
-            "search"
-        );
+        let search_req = req("FkxEE7wZ83c", true);
+        assert!(!hint_due(&lyrics("unison", true), true, true, &search_req), "search");
         let local = req(&format!("{}/music/a.flac", crate::local::SONG_PREFIX), false);
         assert!(!hint_due(&lyrics("unison", true), true, true, &local), "local file");
     }

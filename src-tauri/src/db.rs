@@ -490,8 +490,8 @@ impl Db {
 
     pub fn get_setting(&self, key: &str) -> Option<String> {
         let conn = self.0.lock().unwrap();
-        let raw: Option<String> =
-            conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok();
+        let sql = "SELECT value FROM settings WHERE key = ?1";
+        let raw: Option<String> = conn.query_row(sql, [key], |r| r.get(0)).ok();
         if crate::secrets::is_secret_key(key) {
             raw.and_then(|v| crate::secrets::unprotect(&v))
         } else {
@@ -1727,11 +1727,8 @@ fn migrate_plays(conn: &mut Connection) -> rusqlite::Result<()> {
 #[cfg(windows)]
 fn migrate_secrets_at_rest(conn: &Connection) {
     for key in crate::secrets::SECRET_SETTINGS {
-        let Ok(raw) =
-            conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
-                r.get::<_, String>(0)
-            })
-        else {
+        let sql = "SELECT value FROM settings WHERE key = ?1";
+        let Ok(raw) = conn.query_row(sql, [key], |r| r.get::<_, String>(0)) else {
             continue;
         };
         if raw.is_empty() || crate::secrets::is_protected(&raw) {
@@ -1739,18 +1736,16 @@ fn migrate_secrets_at_rest(conn: &Connection) {
         }
         let protected = crate::secrets::protect(&raw);
         if !protected.is_empty() {
-            let _ = conn.execute(
-                "UPDATE settings SET value = ?1 WHERE key = ?2",
-                [protected.as_str(), key],
-            );
+            let sql = "UPDATE settings SET value = ?1 WHERE key = ?2";
+            let _ = conn.execute(sql, [protected.as_str(), key]);
         }
     }
     let rows: Vec<(String, String)> = {
         let mut found = Vec::new();
         if let Ok(mut stmt) = conn.prepare("SELECT id, session_cookie FROM accounts") {
-            if let Ok(rows) =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            {
+            let mapped =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+            if let Ok(rows) = mapped {
                 found.extend(rows.flatten());
             }
         }
@@ -1762,10 +1757,8 @@ fn migrate_secrets_at_rest(conn: &Connection) {
         }
         let protected = crate::secrets::protect(&raw);
         if !protected.is_empty() {
-            let _ = conn.execute(
-                "UPDATE accounts SET session_cookie = ?1 WHERE id = ?2",
-                [protected.as_str(), id.as_str()],
-            );
+            let sql = "UPDATE accounts SET session_cookie = ?1 WHERE id = ?2";
+            let _ = conn.execute(sql, [protected.as_str(), id.as_str()]);
         }
     }
 }
@@ -3030,21 +3023,12 @@ mod tests {
 
         {
             let conn = d.0.lock().unwrap();
-            let raw_setting: String = conn
-                .query_row("SELECT value FROM settings WHERE key = 'session_cookie'", [], |r| {
-                    r.get(0)
-                })
-                .unwrap();
-            let raw_lfm: String = conn
-                .query_row("SELECT value FROM settings WHERE key = 'lastfm_session_key'", [], |r| {
-                    r.get(0)
-                })
-                .unwrap();
-            let raw_acc: String = conn
-                .query_row("SELECT session_cookie FROM accounts WHERE id = 'ga-test'", [], |r| {
-                    r.get(0)
-                })
-                .unwrap();
+            let q1 = "SELECT value FROM settings WHERE key = 'session_cookie'";
+            let raw_setting: String = conn.query_row(q1, [], |r| r.get(0)).unwrap();
+            let q2 = "SELECT value FROM settings WHERE key = 'lastfm_session_key'";
+            let raw_lfm: String = conn.query_row(q2, [], |r| r.get(0)).unwrap();
+            let q3 = "SELECT session_cookie FROM accounts WHERE id = 'ga-test'";
+            let raw_acc: String = conn.query_row(q3, [], |r| r.get(0)).unwrap();
             for raw in [&raw_setting, &raw_lfm, &raw_acc] {
                 assert!(crate::secrets::is_protected(raw), "expected dpapi prefix: {raw}");
                 assert!(!raw.contains("secret123"));
@@ -3054,10 +3038,8 @@ mod tests {
 
         assert_eq!(d.get_setting("session_cookie").as_deref(), Some("SAPISID=secret123; SID=abc"));
         assert_eq!(d.get_setting("lastfm_session_key").as_deref(), Some("lfm-secret-999"));
-        assert_eq!(
-            d.get_account("ga-test").unwrap().session_cookie,
-            "SAPISID=secret123; SID=abc"
-        );
+        let got_acc = d.get_account("ga-test").unwrap();
+        assert_eq!(got_acc.session_cookie, "SAPISID=secret123; SID=abc");
     }
 }
 

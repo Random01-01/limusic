@@ -87,9 +87,8 @@ pub fn open_login(app: AppHandle, state: Arc<AppState>, add_account: bool) {
                                 let _ = app.emit("login-error", e);
                             }
                         }
-                        if state.db.get_setting("keep_login_webview_session").as_deref()
-                            != Some("true")
-                        {
+                        let keep = state.db.get_setting("keep_login_webview_session");
+                        if keep.as_deref() != Some("true") {
                             clear_webview_session(&app);
                         }
                         close_login(&app);

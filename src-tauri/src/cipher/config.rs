@@ -204,12 +204,8 @@ impl PlayerConfigStore {
     async fn fetch_and_merge(&self) -> bool {
         let mut incoming: HashMap<String, PlayerConfig> = HashMap::new();
         for url in REGISTRY_URLS {
-            let text = match crate::http::client()
-                .get(url)
-                .timeout(Duration::from_secs(15))
-                .send()
-                .await
-            {
+            let req = crate::http::client().get(url).timeout(Duration::from_secs(15));
+            let text = match req.send().await {
                 Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
                 Ok(r) => {
                     tracing::debug!(url, status = %r.status(), "player config registry unavailable");

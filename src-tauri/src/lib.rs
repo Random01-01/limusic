@@ -1184,9 +1184,8 @@ pub fn run() {
 
             // Phase 2 extraction stack: cipher + PoToken hidden webviews behind the orchestrator.
             let config = Arc::new(PlayerConfigStore::new(&data_dir));
-            config.set_remote_enabled(
-                db.get_setting("cipher_remote_registry").as_deref() != Some("false"),
-            );
+            let remote_on = db.get_setting("cipher_remote_registry").as_deref() != Some("false");
+            config.set_remote_enabled(remote_on);
             app.manage(config.clone());
             let cipher = Arc::new(CipherDeobfuscator::new(handle.clone(), &data_dir, config));
             let potoken = Arc::new(PoTokenGenerator::new(db.clone()));
