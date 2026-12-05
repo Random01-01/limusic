@@ -3001,10 +3001,7 @@ mod tests {
             slots(Some("unison,limusic,lyricsplus")),
             [("unison", 0), ("limusic", 1), ("lyricsplus", 1)]
         );
-        assert_eq!(
-            slots(Some("-limusic,unison,lyricsplus")),
-            [("unison", 0), ("lyricsplus", 1)]
-        );
+        assert_eq!(slots(Some("-limusic,unison,lyricsplus")), [("unison", 0), ("lyricsplus", 1)]);
     }
 
     #[test]
