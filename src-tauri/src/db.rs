@@ -3101,6 +3101,14 @@ mod tests {
                 conn.query_row("SELECT value FROM settings WHERE key = ?1", [k], |r| r.get(0))
                     .unwrap()
             };
+            let (acc_cookie, acc_json, acc_sync): (String, String, String) = conn
+                .query_row(
+                    "SELECT session_cookie, account_json, data_sync_id FROM accounts \
+                     WHERE id = 'ga-test'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
             let raw_rows = [
                 raw_setting("session_cookie"),
                 raw_setting("lastfm_session_key"),
@@ -3108,18 +3116,9 @@ mod tests {
                 raw_setting("selected_identity_json"),
                 raw_setting("data_sync_id"),
                 raw_setting("visitor_data"),
-                conn.query_row("SELECT session_cookie FROM accounts WHERE id = 'ga-test'", [], |r| {
-                    r.get(0)
-                })
-                .unwrap(),
-                conn.query_row("SELECT account_json FROM accounts WHERE id = 'ga-test'", [], |r| {
-                    r.get(0)
-                })
-                .unwrap(),
-                conn.query_row("SELECT data_sync_id FROM accounts WHERE id = 'ga-test'", [], |r| {
-                    r.get(0)
-                })
-                .unwrap(),
+                acc_cookie,
+                acc_json,
+                acc_sync,
             ];
             for raw in &raw_rows {
                 assert!(crate::secrets::is_protected(raw), "expected dpapi prefix: {raw}");
