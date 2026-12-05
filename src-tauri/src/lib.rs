@@ -1113,9 +1113,23 @@ pub fn run() {
                         .build()?;
                 keep_on_screen(&w);
             }
-            let cookie = db.get_setting("session_cookie").filter(|s| !s.is_empty());
-            let data_sync_id = state::persisted_data_sync_id(&db);
-            let visitor_data = db.get_setting("visitor_data").filter(|s| !s.is_empty());
+            let ephemeral_session =
+                db.get_setting("ephemeral_session").as_deref() == Some("true");
+            let (cookie, data_sync_id, visitor_data, page_id) = if ephemeral_session {
+                db.delete_setting("session_cookie");
+                db.delete_setting("active_account");
+                db.delete_setting("visitor_data");
+                let _ = db.clear_auth_identity();
+                db.clear_all_accounts();
+                (None, None, None, None)
+            } else {
+                (
+                    db.get_setting("session_cookie").filter(|s| !s.is_empty()),
+                    state::persisted_data_sync_id(&db),
+                    db.get_setting("visitor_data").filter(|s| !s.is_empty()),
+                    state::persisted_page_id(&db),
+                )
+            };
             // First run (no stored visitorData): bootstrap it in the background after the window is
             // up, rather than blocking setup on a network GET (up to 60s on a bad connection). See
             // the spawned task after AppState is created.
@@ -1125,13 +1139,8 @@ pub fn run() {
             }
 
             let visitor_for_prewarm = visitor_data.clone();
-            let session = Session {
-                locale: Locale::default(),
-                visitor_data,
-                data_sync_id,
-                cookie,
-                page_id: state::persisted_page_id(&db),
-            };
+            let session =
+                Session { locale: Locale::default(), visitor_data, data_sync_id, cookie, page_id };
             let it = match InnerTube::new(session, proxy.as_deref()) {
                 Ok(it) => it,
                 Err(e) => fatal("Limusic could not start its network client", &e.to_string()),
@@ -1376,7 +1385,9 @@ pub fn run() {
                     match st.it.fetch_visitor_data().await {
                         Ok(vd) => {
                             st.it.set_visitor_data(Some(vd.clone()));
-                            st.db.set_setting("visitor_data", &vd);
+                            if !st.is_ephemeral_session() {
+                                st.db.set_setting("visitor_data", &vd);
+                            }
                             tracing::info!("visitorData bootstrapped (background)");
                             potoken.prewarm(&vd).await;
                         }

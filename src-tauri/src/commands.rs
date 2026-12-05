@@ -296,7 +296,7 @@ pub async fn get_queue(state: St<'_>) -> Result<serde_json::Value, String> {
 /// `visitor_data`) and internal blobs (`queue_json`, `queue_index`, `queue_position`) never cross
 /// into the webview: they'd otherwise ship the login credential to the renderer on every open, and
 /// the webview can't overwrite them either.
-const UI_SETTINGS: [&str; 37] = [
+const UI_SETTINGS: [&str; 38] = [
     "volume",
     "proxy",
     "quality",
@@ -333,6 +333,7 @@ const UI_SETTINGS: [&str; 37] = [
     "crossfade_secs",
     "locale",
     "keep_login_webview_session",
+    "ephemeral_session",
     "cipher_remote_registry",
 ];
 
@@ -573,6 +574,9 @@ pub async fn set_setting(
         if let Some(cfg) = app.try_state::<Arc<crate::cipher::PlayerConfigStore>>() {
             cfg.set_remote_enabled(value != "false");
         }
+    }
+    if key == "ephemeral_session" && value == "true" {
+        state.purge_persisted_auth();
     }
     // Hand the frame back to the compositor (or take it again). macOS is not on this path: its
     // titlebar style is fixed at window creation, so the setting is hidden there.

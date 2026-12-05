@@ -144,6 +144,12 @@ pub(crate) fn emit_problem(app: &tauri::AppHandle, problem: Option<&str>) {
     let _ = app.emit("listenbrainz-problem", problem);
 }
 
+fn is_safe_username(username: &str) -> bool {
+    !username.is_empty()
+        && !username.contains("..")
+        && !username.chars().any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%' | '\r' | '\n'))
+}
+
 async fn validate(token: &str, root: &str) -> Result<String, String> {
     let resp = crate::http::client()
         .get(format!("{}/1/validate-token", root_or_default(root)))
@@ -177,9 +183,9 @@ async fn validate(token: &str, root: &str) -> Result<String, String> {
     }
     body.get("user_name")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_safe_username(s))
         .map(str::to_owned)
-        .ok_or_else(|| "ListenBrainz validated the token but named no user".to_string())
+        .ok_or_else(|| "ListenBrainz validated the token but named no valid user".to_string())
 }
 
 fn emit_state(
@@ -227,7 +233,7 @@ pub fn status(state: &AppState) -> serde_json::Value {
 /// The connected user's listen count, for the Scrobbling tab's account card. `None` when nobody
 /// is connected or ListenBrainz didn't answer.
 pub async fn profile(state: &AppState) -> Option<Profile> {
-    let username = state.db.get_setting("listenbrainz_username").filter(|s| !s.is_empty())?;
+    let username = state.db.get_setting("listenbrainz_username").filter(|s| is_safe_username(s))?;
     let root = root_or_default(&state.db.get_setting("listenbrainz_url").unwrap_or_default());
     // Listen counts are public: no token needed.
     let body: serde_json::Value = crate::http::client()
@@ -352,5 +358,13 @@ mod tests {
         // Not the user's to fix: stays a log line.
         assert_eq!(problem(StatusCode::BAD_REQUEST, unverified), None);
         assert_eq!(problem(StatusCode::SERVICE_UNAVAILABLE, ""), None);
+    }
+
+    #[test]
+    fn unsafe_usernames_are_rejected() {
+        assert!(is_safe_username("alice_music-1"));
+        for bad in ["", "../admin", "a/b", r"a\b", "a?x=1", "a#f", "a%2f", "a\nb"] {
+            assert!(!is_safe_username(bad), "{bad} should be rejected");
+        }
     }
 }

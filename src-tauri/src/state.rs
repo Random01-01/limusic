@@ -180,6 +180,8 @@ pub struct AppState {
     /// after the user signed out and putting them back in. Async because it is held across those
     /// awaits, which a std `Mutex` cannot be.
     auth: tokio::sync::Mutex<()>,
+    /// In-memory auth metadata when `ephemeral_session` is enabled so nothing hits SQLite.
+    ephemeral_auth: std::sync::Mutex<EphemeralAuth>,
     /// Serializes concurrent source reloads and lookahead priming.
     reload_mutex: tokio::sync::Mutex<()>,
     /// One turn per video id being resolved ([`resolve_turn`]). Several things prime the next
@@ -238,6 +240,12 @@ struct SelectedIdentity {
 pub enum SignInOutcome {
     Complete,
     SelectionRequired,
+}
+
+#[derive(Default)]
+struct EphemeralAuth {
+    selected: Option<SelectedIdentity>,
+    selection_pending: bool,
 }
 
 impl SelectedIdentity {
@@ -765,6 +773,7 @@ impl AppState {
             crossfade_hold: AtomicBool::new(false),
             crossfade_apply: Mutex::new(()),
             auth: tokio::sync::Mutex::default(),
+            ephemeral_auth: std::sync::Mutex::default(),
             reload_mutex: tokio::sync::Mutex::default(),
             resolving: Default::default(),
             loading: AtomicU64::new(0),
@@ -1084,13 +1093,24 @@ impl AppState {
             // mark the login unfinished, and remove stale projections. A restart will reopen the
             // required picker instead of silently acting as YouTube's default channel.
             self.it.set_data_sync_id(None);
-            self.db.set_pending_auth_selection(&cookie, None).map_err(|error| {
-                self.restore_auth_transport(previous_cookie.clone(), previous_data_sync_id.clone());
-                self.restore_session_cookie_setting(previous_cookie.as_deref());
-                error.to_string()
-            })?;
-            self.persist_visitor_data(active_visitor_data.as_deref());
-            self.sync_active_account();
+            if self.is_ephemeral_session() {
+                *self.ephemeral_auth.lock().unwrap() =
+                    EphemeralAuth { selected: None, selection_pending: true };
+                if let Some(vd) = active_visitor_data.as_deref() {
+                    self.it.set_visitor_data(Some(vd.to_owned()));
+                }
+            } else {
+                self.db.set_pending_auth_selection(&cookie, None).map_err(|error| {
+                    self.restore_auth_transport(
+                        previous_cookie.clone(),
+                        previous_data_sync_id.clone(),
+                    );
+                    self.restore_session_cookie_setting(previous_cookie.as_deref());
+                    error.to_string()
+                })?;
+                self.persist_visitor_data(active_visitor_data.as_deref());
+                self.sync_active_account();
+            }
             let _ = self.app.emit("account-selection-required", ());
             return Ok(SignInOutcome::SelectionRequired);
         }
@@ -1120,7 +1140,7 @@ impl AppState {
         let selected_id = self.it.data_sync_id();
         // Nothing is selected yet during a forced first pick, so YouTube's own default marker
         // would be a lie: the user hasn't chosen it, and picking it is still a required step.
-        let pending = auth_selection_pending(&self.db);
+        let pending = self.is_auth_selection_pending();
         Ok(identities
             .iter()
             .map(|identity| {
@@ -1191,22 +1211,31 @@ impl AppState {
         visitor_data: Option<&str>,
     ) -> Result<serde_json::Value, String> {
         let account = selected.account_json(true);
-        let selected_json = serde_json::to_string(&selected).map_err(|e| e.to_string())?;
-        let account_json = account.to_string();
-        let session_cookie = self
-            .it
-            .cookie()
-            .ok_or("The YouTube session expired before the channel could be saved.")?;
-        self.db
-            .set_auth_identity(
-                &session_cookie,
-                &selected_json,
-                selected.data_sync_id.as_deref(),
-                &account_json,
-            )
-            .map_err(|e| format!("Couldn't save the selected YouTube channel: {e}"))?;
-        self.persist_visitor_data(visitor_data);
-        self.sync_active_account();
+        if self.is_ephemeral_session() {
+            *self.ephemeral_auth.lock().unwrap() =
+                EphemeralAuth { selected: Some(selected.clone()), selection_pending: false };
+            if let Some(visitor_data) = visitor_data {
+                self.it.set_visitor_data(Some(visitor_data.to_owned()));
+            }
+        } else {
+            let selected_json = serde_json::to_string(&selected).map_err(|e| e.to_string())?;
+            let account_json = account.to_string();
+            let session_cookie = self
+                .it
+                .cookie()
+                .ok_or("The YouTube session expired before the channel could be saved.")?;
+            self.db
+                .set_auth_identity(
+                    &session_cookie,
+                    &selected_json,
+                    selected.data_sync_id.as_deref(),
+                    &account_json,
+                )
+                .map_err(|e| format!("Couldn't save the selected YouTube channel: {e}"))?;
+            self.persist_visitor_data(visitor_data);
+            self.sync_active_account();
+            *self.ephemeral_auth.lock().unwrap() = EphemeralAuth::default();
+        }
         self.forget_playlist_index();
         self.it.set_data_sync_id(selected.data_sync_id.clone());
         self.it.set_page_id(selected.data_sync_id.clone().zip(selected.page_id.clone()));
@@ -1223,12 +1252,43 @@ impl AppState {
         self.db.delete_setting(crate::commands::PLAYLIST_INDEX_READONLY);
     }
 
+    pub fn is_ephemeral_session(&self) -> bool {
+        self.db.get_setting("ephemeral_session").as_deref() == Some("true")
+    }
+
+    fn is_auth_selection_pending(&self) -> bool {
+        self.ephemeral_auth.lock().unwrap().selection_pending || auth_selection_pending(&self.db)
+    }
+
+    /// Purge all persisted Google session credentials and identity metadata from SQLite and the
+    /// login WebView, keeping any active live session in RAM when `ephemeral_session` is enabled.
+    pub fn purge_persisted_auth(&self) {
+        if self.it.is_logged_in() {
+            let mut eph = self.ephemeral_auth.lock().unwrap();
+            if eph.selected.is_none() {
+                eph.selected = selected_identity_from_db(&self.db);
+            }
+            if !eph.selection_pending {
+                eph.selection_pending = auth_selection_pending(&self.db);
+            }
+        }
+        self.db.delete_setting("session_cookie");
+        self.db.delete_setting("active_account");
+        self.db.delete_setting("visitor_data");
+        let _ = self.db.clear_auth_identity();
+        self.db.clear_all_accounts();
+        crate::session::clear_webview_session(&self.app);
+    }
+
     fn restore_auth_transport(&self, cookie: Option<String>, data_sync_id: Option<String>) {
         self.it.set_cookie(cookie);
         self.it.set_data_sync_id(data_sync_id);
     }
 
     fn restore_session_cookie_setting(&self, cookie: Option<&str>) {
+        if self.is_ephemeral_session() {
+            return;
+        }
         if let Some(cookie) = cookie {
             self.db.set_setting("session_cookie", cookie);
         } else {
@@ -1239,7 +1299,9 @@ impl AppState {
     fn persist_visitor_data(&self, visitor_data: Option<&str>) {
         if let Some(visitor_data) = visitor_data {
             self.it.set_visitor_data(Some(visitor_data.to_owned()));
-            self.db.set_setting("visitor_data", visitor_data);
+            if !self.is_ephemeral_session() {
+                self.db.set_setting("visitor_data", visitor_data);
+            }
         }
     }
 
@@ -1385,6 +1447,7 @@ impl AppState {
     fn clear_session(&self) {
         self.it.set_cookie(None);
         self.it.set_data_sync_id(None);
+        *self.ephemeral_auth.lock().unwrap() = EphemeralAuth::default();
         self.db.delete_setting("session_cookie");
         self.db.delete_setting("active_account");
         self.forget_playlist_index();
@@ -1398,6 +1461,9 @@ impl AppState {
     /// account switch), so the saved row for the active session is always current. Best-effort: a
     /// failure leaves the projections consistent with the transport and the next persist retries.
     fn sync_active_account(&self) {
+        if self.is_ephemeral_session() {
+            return;
+        }
         let Some(cookie) = self.it.cookie() else { return };
         let Some(id) = crate::db::account_key(&cookie) else { return };
         let account = StoredAccount {
@@ -1423,6 +1489,9 @@ impl AppState {
     /// account's own row. Keyed on the jar's own SAPISID, so a switch racing this write cannot
     /// file one account's cookies under another account's row.
     pub fn persist_rotated_cookie(&self) {
+        if self.is_ephemeral_session() {
+            return;
+        }
         let Some(cookie) = self.it.cookie() else { return };
         let Some(id) = crate::db::account_key(&cookie) else { return };
         self.db.set_setting("session_cookie", &cookie);
@@ -1463,6 +1532,19 @@ impl AppState {
     /// Current account for the UI. New installs derive it from the canonical selected identity;
     /// legacy `account_json` remains a read fallback so existing databases migrate without a wipe.
     pub fn account_snapshot(&self) -> serde_json::Value {
+        if self.it.is_logged_in() {
+            let eph = self.ephemeral_auth.lock().unwrap();
+            if eph.selection_pending {
+                return serde_json::json!({
+                    "signedIn": true,
+                    "selectionRequired": true,
+                    "canSwitch": true,
+                });
+            }
+            if let Some(selected) = &eph.selected {
+                return selected.account_json(true);
+            }
+        }
         if auth_selection_pending(&self.db) && self.it.is_logged_in() {
             return serde_json::json!({
                 "signedIn": true,

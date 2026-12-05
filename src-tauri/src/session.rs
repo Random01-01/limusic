@@ -87,8 +87,11 @@ pub fn open_login(app: AppHandle, state: Arc<AppState>, add_account: bool) {
                                 let _ = app.emit("login-error", e);
                             }
                         }
-                        let keep = state.db.get_setting("keep_login_webview_session");
-                        if keep.as_deref() != Some("true") {
+                        let ephemeral = state.is_ephemeral_session();
+                        let keep = !ephemeral
+                            && state.db.get_setting("keep_login_webview_session").as_deref()
+                                == Some("true");
+                        if !keep {
                             clear_webview_session(&app);
                         }
                         close_login(&app);
@@ -185,7 +188,9 @@ fn no_webgl(win: &tauri::WebviewWindow) {
 /// Nothing is emitted on failure: the user is already looking at "sign in again", and a webview
 /// session that has genuinely expired leaves them exactly where they were.
 pub async fn refresh_session(app: AppHandle, state: Arc<AppState>) {
-    if state.db.get_setting("keep_login_webview_session").as_deref() != Some("true") {
+    if state.is_ephemeral_session()
+        || state.db.get_setting("keep_login_webview_session").as_deref() != Some("true")
+    {
         return;
     }
     if !state.it.is_logged_in() || !claim_refresh() {

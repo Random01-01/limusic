@@ -257,23 +257,34 @@ fn push_tail_chars(out: &mut String, text: &str, budget: usize) {
 
 /// Strip everything a public issue must not carry. Over-eager on purpose, in this order:
 ///
-/// 1. the home directory, which carries the user's account name, becomes `~`;
-/// 2. known secret-bearing keys lose their value, however short it is (a `SAPISID` is under 40
-///    characters, so rule 4 alone would miss it);
-/// 3. every URL loses its query string, which is where `pot`, `sig`, `ip` and `ei` live;
-/// 4. any run of 40+ token characters is assumed to be a credential;
-/// 5. IPv4 addresses go, except loopback (the video proxy's own address is worth keeping).
+/// 1. the home directory (both native and forward-slash forms), which carries the user's account
+///    name, becomes `~`;
+/// 2. any DPAPI blob (`dpapi:v*:...`) is stripped before token matching;
+/// 3. `Bearer`/`Token` authorization headers lose their credential;
+/// 4. known secret-bearing keys lose their value, however short it is (a `SAPISID` is under 40
+///    characters, so rule 8 alone would miss it);
+/// 5. every URL loses its query string, which is where `pot`, `sig`, `ip` and `ei` live;
+/// 6. email addresses become `<email>`;
+/// 7. IPv4 addresses go, except loopback (the video proxy's own address is worth keeping);
+/// 8. any run of 40+ token characters is assumed to be a credential.
 fn redact(text: &str) -> String {
+    static DPAPI_BLOB: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"dpapi:v\d+:[A-Za-z0-9+/=]+").unwrap());
+    static AUTH_SCHEME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(Bearer|Token)\s+[A-Za-z0-9._~+/=-]{8,}").unwrap());
     static SECRET_KV: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             // The leading class rules out a Rust module path: `app_lib::potoken: …` is a tracing
             // target, not a `token: value` pair, and eating the rest of that line loses the message.
-            r#"(?im)(^|[^\w:])(cookie|authorization|sapisidhash|sapisid|hsid|ssid|apisid|psid|sid|__secure[a-z0-9_-]*|potoken|po_token|pot|signature|sig|api_sig|session_key|session_token|sk|token|visitor_?data|data_?sync_?id|api_?key)\s*[:=]\s*"?([^\s",;&)]+)"#,
+            r#"(?im)(^|[^\w:])(cookie|authorization|sapisidhash|sapisid|hsid|ssid|apisid|psid|sid|__secure[a-z0-9_-]*|potoken|po_token|pot|signature|sig|api_sig|session_key|session_token|session_cookie|limusic_token|device_link|lastfm_session_key|listenbrainz_token|sk|token|visitor_?data|data_?sync_?id|api_?key)\s*[:=]\s*"?([^\s",;&)]+)"#,
         )
         .unwrap()
     });
     static URL_QUERY: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"(https?://[^\s"'<>]+?)\?[^\s"'<>]*"#).unwrap());
+    static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap()
+    });
     static LONG_TOKEN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[A-Za-z0-9_\-]{40,}").unwrap());
     static IPV4: LazyLock<Regex> =
@@ -284,11 +295,18 @@ fn redact(text: &str) -> String {
         if let Ok(home) = std::env::var(var) {
             if home.len() > 1 {
                 text = text.replace(&home, "~");
+                let slash_home = home.replace('\\', "/");
+                if slash_home != home {
+                    text = text.replace(&slash_home, "~");
+                }
             }
         }
     }
+    let text = DPAPI_BLOB.replace_all(&text, "dpapi:<redacted>");
+    let text = AUTH_SCHEME.replace_all(&text, "${1} <redacted>");
     let text = SECRET_KV.replace_all(&text, "${1}${2}=<redacted>");
     let text = URL_QUERY.replace_all(&text, "${1}?<redacted>");
+    let text = EMAIL.replace_all(&text, "<email>");
     let text = IPV4.replace_all(&text, |c: &regex::Captures| {
         let ip = &c[0];
         if ip.starts_with("127.") || ip.starts_with("0.") {
@@ -335,6 +353,40 @@ mod tests {
         assert!(out.contains("googlevideo.com/videoplayback"), "{out}");
         // A tracing target that merely ends in a secret-ish word keeps its message.
         assert!(out.contains("app_lib::potoken: session token still valid"), "{out}");
+    }
+
+    #[test]
+    fn redaction_strips_dpapi_blobs_auth_schemes_and_emails() {
+        let saved = std::env::var("USERPROFILE").ok();
+        std::env::set_var("USERPROFILE", r"C:\Users\diag-win-user-9k");
+        let log = concat!(
+            "dpapi:v1:AQAA+/==abc123XYZ+9/0=\n",
+            "Authorization: Bearer short-jwt-12345\n",
+            "header Token lb-short-token-99\n",
+            "signed in as alice.music@gmail.com\n",
+            "lastfm_session_key=sk123 listenbrainz_token=lb999 limusic_token=lt777\n",
+            "path=C:/Users/diag-win-user-9k/AppData/Roaming/com.limusic.desktop\n",
+        );
+        let out = redact(log);
+        match saved {
+            Some(v) => std::env::set_var("USERPROFILE", v),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+        for leaked in [
+            "AQAA+/==abc123XYZ+9/0=",
+            "short-jwt-12345",
+            "lb-short-token-99",
+            "alice.music@gmail.com",
+            "sk123",
+            "lb999",
+            "lt777",
+            "diag-win-user-9k",
+        ] {
+            assert!(!out.contains(leaked), "{leaked} survived redaction:\n{out}");
+        }
+        assert!(out.contains("dpapi:<redacted>"), "{out}");
+        assert!(out.contains("<email>"), "{out}");
+        assert!(out.contains("path=~/AppData/Roaming/com.limusic.desktop"), "{out}");
     }
 
     // `header` needs an `AppHandle`, so it has no test of its own. The two tests below feed `redact`

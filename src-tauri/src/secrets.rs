@@ -1,13 +1,24 @@
-//! At-rest protection for locally stored credentials using Windows DPAPI.
+//! At-rest protection for locally stored credentials and account identity metadata using Windows
+//! DPAPI.
 //!
 //! Sensitive settings (`session_cookie`, `limusic_token`, `device_link`, `lastfm_session_key`,
-//! `listenbrainz_token`) and saved `accounts.session_cookie` rows are encrypted under the active
+//! `listenbrainz_token`, `account_json`, `selected_identity_json`, `data_sync_id`,
+//! `visitor_data`) and saved `accounts` credential/identity columns are encrypted under the active
 //! Windows user account via `CryptProtectData` before hitting `limusic.sqlite`. On non-Windows
 //! hosts this module passes plaintext through so cross-platform unit tests and Linux/macOS builds
 //! continue to work unchanged.
 
-pub const SECRET_SETTINGS: [&str; 5] =
-    ["session_cookie", "limusic_token", "device_link", "lastfm_session_key", "listenbrainz_token"];
+pub const SECRET_SETTINGS: [&str; 9] = [
+    "session_cookie",
+    "limusic_token",
+    "device_link",
+    "lastfm_session_key",
+    "listenbrainz_token",
+    "account_json",
+    "selected_identity_json",
+    "data_sync_id",
+    "visitor_data",
+];
 
 const DPAPI_PREFIX: &str = "dpapi:v1:";
 #[cfg(windows)]
@@ -84,6 +95,14 @@ pub fn unprotect(stored: &str) -> Option<String> {
     } else {
         Some(stored.to_owned())
     }
+}
+
+pub fn protect_opt(plaintext: Option<&str>) -> Option<String> {
+    plaintext.map(protect)
+}
+
+pub fn unprotect_opt(stored: Option<String>) -> Option<String> {
+    stored.and_then(|raw| unprotect(&raw))
 }
 
 #[cfg(windows)]
@@ -235,5 +254,20 @@ mod tests {
             assert_eq!(protect(&protected), protected);
         }
         assert_eq!(unprotect(&protected), Some(secret.to_owned()));
+    }
+
+    #[test]
+    fn optional_helpers_round_trip_and_preserve_none() {
+        assert_eq!(protect_opt(None), None);
+        assert_eq!(unprotect_opt(None), None);
+        let sample = r#"{"email":"a@b.com"}"#;
+        let protected = protect_opt(Some(sample));
+        #[cfg(windows)]
+        {
+            let raw = protected.as_deref().unwrap();
+            assert!(is_protected(raw));
+            assert!(!raw.contains("a@b.com"));
+        }
+        assert_eq!(unprotect_opt(protected).as_deref(), Some(sample));
     }
 }

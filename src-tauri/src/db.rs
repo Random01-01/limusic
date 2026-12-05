@@ -402,6 +402,11 @@ impl Db {
                         .ok()
                 };
                 let protected_cookie = crate::secrets::protect(cookie);
+                let data_sync_id = crate::secrets::protect_opt(get("data_sync_id").as_deref());
+                let selected_id =
+                    crate::secrets::protect_opt(get("selected_identity_json").as_deref());
+                let account_json = crate::secrets::protect_opt(get("account_json").as_deref());
+                let visitor_data = crate::secrets::protect_opt(get("visitor_data").as_deref());
                 let _ = conn.execute(
                     "INSERT OR IGNORE INTO accounts(id, session_cookie, data_sync_id, \
                      selected_identity_json, account_json, visitor_data, added_at) \
@@ -409,10 +414,10 @@ impl Db {
                     rusqlite::params![
                         id,
                         protected_cookie,
-                        get("data_sync_id"),
-                        get("selected_identity_json"),
-                        get("account_json"),
-                        get("visitor_data"),
+                        data_sync_id,
+                        selected_id,
+                        account_json,
+                        visitor_data,
                         now_secs()
                     ],
                 );
@@ -543,6 +548,9 @@ impl Db {
     ) -> rusqlite::Result<()> {
         let mut conn = self.0.lock().unwrap();
         let protected_cookie = crate::secrets::protect(session_cookie);
+        let protected_selected = crate::secrets::protect(selected_json);
+        let protected_data_sync_id = data_sync_id.map(crate::secrets::protect);
+        let protected_account = crate::secrets::protect(account_json);
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO settings(key, value) VALUES('session_cookie', ?1)
@@ -552,9 +560,9 @@ impl Db {
         tx.execute(
             "INSERT INTO settings(key, value) VALUES('selected_identity_json', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [selected_json],
+            [&protected_selected],
         )?;
-        if let Some(id) = data_sync_id {
+        if let Some(id) = protected_data_sync_id.as_deref() {
             tx.execute(
                 "INSERT INTO settings(key, value) VALUES('data_sync_id', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -566,7 +574,7 @@ impl Db {
         tx.execute(
             "INSERT INTO settings(key, value) VALUES('account_json', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [account_json],
+            [&protected_account],
         )?;
         tx.execute("DELETE FROM settings WHERE key = 'account_selection_pending'", [])?;
         tx.commit()
@@ -624,6 +632,10 @@ impl Db {
     pub fn upsert_account(&self, account: &StoredAccount) -> rusqlite::Result<()> {
         let conn = self.0.lock().unwrap();
         let protected_cookie = crate::secrets::protect(&account.session_cookie);
+        let protected_sync = crate::secrets::protect_opt(account.data_sync_id.as_deref());
+        let protected_sel = crate::secrets::protect_opt(account.selected_identity_json.as_deref());
+        let protected_acc = crate::secrets::protect_opt(account.account_json.as_deref());
+        let protected_vis = crate::secrets::protect_opt(account.visitor_data.as_deref());
         conn.execute(
             "INSERT INTO accounts(id, session_cookie, data_sync_id, selected_identity_json, \
              account_json, visitor_data, added_at) \
@@ -637,10 +649,10 @@ impl Db {
             rusqlite::params![
                 account.id,
                 protected_cookie,
-                account.data_sync_id,
-                account.selected_identity_json,
-                account.account_json,
-                account.visitor_data,
+                protected_sync,
+                protected_sel,
+                protected_acc,
+                protected_vis,
                 account.added_at
             ],
         )?;
@@ -661,10 +673,10 @@ impl Db {
                 Ok(StoredAccount {
                     id: r.get(0)?,
                     session_cookie: crate::secrets::unprotect(&raw_cookie).unwrap_or_default(),
-                    data_sync_id: r.get(2)?,
-                    selected_identity_json: r.get(3)?,
-                    account_json: r.get(4)?,
-                    visitor_data: r.get(5)?,
+                    data_sync_id: crate::secrets::unprotect_opt(r.get(2)?),
+                    selected_identity_json: crate::secrets::unprotect_opt(r.get(3)?),
+                    account_json: crate::secrets::unprotect_opt(r.get(4)?),
+                    visitor_data: crate::secrets::unprotect_opt(r.get(5)?),
                     added_at: r.get(6)?,
                 })
             }) {
@@ -686,10 +698,10 @@ impl Db {
                 Ok(StoredAccount {
                     id: r.get(0)?,
                     session_cookie: crate::secrets::unprotect(&raw_cookie).unwrap_or_default(),
-                    data_sync_id: r.get(2)?,
-                    selected_identity_json: r.get(3)?,
-                    account_json: r.get(4)?,
-                    visitor_data: r.get(5)?,
+                    data_sync_id: crate::secrets::unprotect_opt(r.get(2)?),
+                    selected_identity_json: crate::secrets::unprotect_opt(r.get(3)?),
+                    account_json: crate::secrets::unprotect_opt(r.get(4)?),
+                    visitor_data: crate::secrets::unprotect_opt(r.get(5)?),
                     added_at: r.get(6)?,
                 })
             },
@@ -716,6 +728,12 @@ impl Db {
         let _ = conn.execute("DELETE FROM accounts WHERE id = ?1", [id]);
     }
 
+    /// Delete every saved Google account row (used when enabling RAM-only ephemeral sessions).
+    pub fn clear_all_accounts(&self) {
+        let conn = self.0.lock().unwrap();
+        let _ = conn.execute("DELETE FROM accounts", []);
+    }
+
     /// Write a saved account's fields into the active-account `settings` projections and flip the
     /// `active_account` pointer, atomically (used when switching to a saved account), so a crash
     /// mid-switch can't restart into projections for one account and a pointer for another.
@@ -737,10 +755,11 @@ impl Db {
         ] {
             match value {
                 Some(value) => {
+                    let protected = crate::secrets::protect(value);
                     tx.execute(
                         "INSERT INTO settings(key, value) VALUES(?1, ?2)
                          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        [key, value],
+                        [key, protected.as_str()],
                     )?;
                 }
                 None => {
@@ -1738,26 +1757,57 @@ fn migrate_secrets_at_rest(conn: &Connection) {
             let _ = conn.execute(sql, [protected.as_str(), key]);
         }
     }
-    let rows: Vec<(String, String)> = {
+    let rows: Vec<_> = {
         let mut found = Vec::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT id, session_cookie FROM accounts") {
-            let mapped =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+        let q = "SELECT id, session_cookie, data_sync_id, selected_identity_json, \
+                 account_json, visitor_data FROM accounts";
+        if let Ok(mut stmt) = conn.prepare(q) {
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            });
             if let Ok(rows) = mapped {
                 found.extend(rows.flatten());
             }
         }
         found
     };
-    for (id, raw) in rows {
-        if raw.is_empty() || crate::secrets::is_protected(&raw) {
+    let needs_protect = |v: &str| !v.is_empty() && !crate::secrets::is_protected(v);
+    let opt_needs = |v: &Option<String>| v.as_deref().is_some_and(needs_protect);
+    for (id, cookie, sync_id, selected_id, account_json, visitor_data) in rows {
+        if !needs_protect(&cookie)
+            && !opt_needs(&sync_id)
+            && !opt_needs(&selected_id)
+            && !opt_needs(&account_json)
+            && !opt_needs(&visitor_data)
+        {
             continue;
         }
-        let protected = crate::secrets::protect(&raw);
-        if !protected.is_empty() {
-            let sql = "UPDATE accounts SET session_cookie = ?1 WHERE id = ?2";
-            let _ = conn.execute(sql, [protected.as_str(), id.as_str()]);
-        }
+        let protected_cookie = crate::secrets::protect(&cookie);
+        let protected_sync = crate::secrets::protect_opt(sync_id.as_deref());
+        let protected_sel = crate::secrets::protect_opt(selected_id.as_deref());
+        let protected_acc = crate::secrets::protect_opt(account_json.as_deref());
+        let protected_vis = crate::secrets::protect_opt(visitor_data.as_deref());
+        let sql = "UPDATE accounts SET session_cookie = ?1, data_sync_id = ?2, \
+                   selected_identity_json = ?3, account_json = ?4, visitor_data = ?5 \
+                   WHERE id = ?6";
+        let _ = conn.execute(
+            sql,
+            rusqlite::params![
+                protected_cookie,
+                protected_sync,
+                protected_sel,
+                protected_acc,
+                protected_vis,
+                id
+            ],
+        );
     }
 }
 
@@ -3002,42 +3052,102 @@ mod tests {
         assert_eq!(d.get_setting("account_json"), None);
     }
 
+    #[test]
+    fn clear_all_accounts_removes_saved_rows() {
+        let d = db();
+        let acc = StoredAccount {
+            id: "ga-1".into(),
+            session_cookie: "SAPISID=c1".into(),
+            data_sync_id: Some("sync-1".into()),
+            selected_identity_json: None,
+            account_json: Some(r#"{"email":"a@b.com"}"#.into()),
+            visitor_data: None,
+            added_at: 1,
+        };
+        d.upsert_account(&acc).unwrap();
+        assert_eq!(d.list_accounts().len(), 1);
+        d.clear_all_accounts();
+        assert!(d.list_accounts().is_empty());
+    }
+
     #[cfg(windows)]
     #[test]
     fn sensitive_settings_and_accounts_are_dpapi_encrypted_at_rest() {
         let d = db();
         d.set_setting("session_cookie", "SAPISID=secret123; SID=abc");
         d.set_setting("lastfm_session_key", "lfm-secret-999");
+        d.set_auth_identity(
+            "SAPISID=secret123; SID=abc",
+            r#"{"email":"user@example.com"}"#,
+            Some("sync-123"),
+            r#"{"name":"Alice","email":"user@example.com"}"#,
+        )
+        .unwrap();
         let acc = StoredAccount {
             id: "ga-test".into(),
             session_cookie: "SAPISID=secret123; SID=abc".into(),
-            data_sync_id: None,
-            selected_identity_json: None,
-            account_json: None,
-            visitor_data: None,
+            data_sync_id: Some("sync-123".into()),
+            selected_identity_json: Some(r#"{"email":"user@example.com"}"#.into()),
+            account_json: Some(r#"{"name":"Alice","email":"user@example.com"}"#.into()),
+            visitor_data: Some("visitor-xyz".into()),
             added_at: 1,
         };
         d.upsert_account(&acc).unwrap();
+        d.restore_account(&acc).unwrap();
 
         {
             let conn = d.0.lock().unwrap();
-            let q1 = "SELECT value FROM settings WHERE key = 'session_cookie'";
-            let raw_setting: String = conn.query_row(q1, [], |r| r.get(0)).unwrap();
-            let q2 = "SELECT value FROM settings WHERE key = 'lastfm_session_key'";
-            let raw_lfm: String = conn.query_row(q2, [], |r| r.get(0)).unwrap();
-            let q3 = "SELECT session_cookie FROM accounts WHERE id = 'ga-test'";
-            let raw_acc: String = conn.query_row(q3, [], |r| r.get(0)).unwrap();
-            for raw in [&raw_setting, &raw_lfm, &raw_acc] {
+            let raw_setting = |k: &str| -> String {
+                conn.query_row("SELECT value FROM settings WHERE key = ?1", [k], |r| r.get(0))
+                    .unwrap()
+            };
+            let raw_rows = [
+                raw_setting("session_cookie"),
+                raw_setting("lastfm_session_key"),
+                raw_setting("account_json"),
+                raw_setting("selected_identity_json"),
+                raw_setting("data_sync_id"),
+                raw_setting("visitor_data"),
+                conn.query_row("SELECT session_cookie FROM accounts WHERE id = 'ga-test'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap(),
+                conn.query_row("SELECT account_json FROM accounts WHERE id = 'ga-test'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap(),
+                conn.query_row("SELECT data_sync_id FROM accounts WHERE id = 'ga-test'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap(),
+            ];
+            for raw in &raw_rows {
                 assert!(crate::secrets::is_protected(raw), "expected dpapi prefix: {raw}");
                 assert!(!raw.contains("secret123"));
                 assert!(!raw.contains("lfm-secret-999"));
+                assert!(!raw.contains("user@example.com"));
+                assert!(!raw.contains("sync-123"));
+                assert!(!raw.contains("visitor-xyz"));
             }
         }
 
         assert_eq!(d.get_setting("session_cookie").as_deref(), Some("SAPISID=secret123; SID=abc"));
         assert_eq!(d.get_setting("lastfm_session_key").as_deref(), Some("lfm-secret-999"));
+        assert_eq!(
+            d.get_setting("account_json").as_deref(),
+            Some(r#"{"name":"Alice","email":"user@example.com"}"#)
+        );
+        assert_eq!(d.get_setting("data_sync_id").as_deref(), Some("sync-123"));
+        assert_eq!(d.get_setting("visitor_data").as_deref(), Some("visitor-xyz"));
         let got_acc = d.get_account("ga-test").unwrap();
         assert_eq!(got_acc.session_cookie, "SAPISID=secret123; SID=abc");
+        assert_eq!(got_acc.data_sync_id.as_deref(), Some("sync-123"));
+        assert_eq!(
+            got_acc.account_json.as_deref(),
+            Some(r#"{"name":"Alice","email":"user@example.com"}"#)
+        );
+        assert_eq!(got_acc.visitor_data.as_deref(), Some("visitor-xyz"));
+        assert_eq!(d.list_accounts().len(), 1);
     }
 }
 
