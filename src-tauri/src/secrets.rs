@@ -6,13 +6,8 @@
 //! hosts this module passes plaintext through so cross-platform unit tests and Linux/macOS builds
 //! continue to work unchanged.
 
-pub const SECRET_SETTINGS: [&str; 5] = [
-    "session_cookie",
-    "limusic_token",
-    "device_link",
-    "lastfm_session_key",
-    "listenbrainz_token",
-];
+pub const SECRET_SETTINGS: [&str; 5] =
+    ["session_cookie", "limusic_token", "device_link", "lastfm_session_key", "listenbrainz_token"];
 
 const DPAPI_PREFIX: &str = "dpapi:v1:";
 #[cfg(windows)]
