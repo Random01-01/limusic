@@ -106,11 +106,11 @@ pub fn provider_order(setting: Option<&str>) -> Vec<(&'static str, bool)> {
             }
         }
     }
-    let all_off = !out.is_empty() && out.iter().all(|(_, on)| !on);
+    let fresh = out.is_empty();
     for p in PROVIDERS {
         if !out.iter().any(|(q, _)| *q == p) {
             let at = if p == "limusic" { 0 } else { out.len() };
-            out.insert(at, (p, !all_off));
+            out.insert(at, (p, fresh && p == "youtube"));
         }
     }
     out
@@ -1430,9 +1430,10 @@ fn limusic_on(state: &AppState) -> bool {
 
 /// Whether to tell Limusic about lyrics we just got from a provider it mirrors. Word-timed only,
 /// which is all it stores; never for a search (not the video's own lyrics) or a local file; and
-/// not when the user has switched the Limusic source off, which is the off switch.
-fn hint_due(l: &Lyrics, limusic_on: bool, req: &LyricsRequest) -> bool {
-    matches!(l.provider.as_str(), "unison" | "lyricsplus")
+/// only when both `lyrics_send_hints` and the Limusic source are explicitly enabled.
+fn hint_due(l: &Lyrics, limusic_on: bool, hints_on: bool, req: &LyricsRequest) -> bool {
+    hints_on
+        && matches!(l.provider.as_str(), "unison" | "lyricsplus")
         && word_timed(l)
         && limusic_on
         && !req.searched
@@ -1442,7 +1443,8 @@ fn hint_due(l: &Lyrics, limusic_on: bool, req: &LyricsRequest) -> bool {
 /// Fire and forget: one small POST per song per install (the hit is cached after), the answer is
 /// ignored and a failure is only logged. It never holds up the lyrics.
 fn send_hint(state: &AppState, req: &LyricsRequest, l: &Lyrics) {
-    if !hint_due(l, limusic_on(state), req) {
+    let hints_on = state.db.get_setting("lyrics_send_hints").as_deref() == Some("true");
+    if !hint_due(l, limusic_on(state), hints_on, req) {
         return;
     }
     let mut body = serde_json::json!({
@@ -2599,20 +2601,23 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        assert_eq!(ids(provider_order(None)), PROVIDERS.join(","));
-        // Unknown and repeated ids are dropped; the ones it doesn't name follow, switched on.
+        assert_eq!(
+            ids(provider_order(None)),
+            "-limusic,-unison,-lyricsplus,-lrcred,-lrclib,youtube,-netease,-qq,-kugou"
+        );
+        // Unknown and repeated ids are dropped; unnamed ones stay off (opt-in privacy default).
         assert_eq!(
             ids(provider_order(Some("lrclib, -unison,boidu,gone,lrclib"))),
-            "limusic,lrclib,-unison,lyricsplus,lrcred,youtube,netease,qq,kugou"
+            "-limusic,lrclib,-unison,-lyricsplus,-lrcred,-youtube,-netease,-qq,-kugou"
         );
         // Named, Limusic stays where the user put it, on or off.
         assert_eq!(
             ids(provider_order(Some("lrclib,limusic,unison"))),
-            "lrclib,limusic,unison,lyricsplus,lrcred,youtube,netease,qq,kugou"
+            "lrclib,limusic,unison,-lyricsplus,-lrcred,-youtube,-netease,-qq,-kugou"
         );
         assert_eq!(
             ids(provider_order(Some("unison,-limusic"))),
-            "unison,-limusic,lyricsplus,lrcred,lrclib,youtube,netease,qq,kugou"
+            "unison,-limusic,-lyricsplus,-lrcred,-lrclib,-youtube,-netease,-qq,-kugou"
         );
         // Every source off stays every source off when a release adds one, Limusic included.
         assert_eq!(
@@ -2780,7 +2785,7 @@ mod tests {
     #[test]
     fn a_cached_lyric_is_rechecked_when_it_is_old_enough_and_limusic_could_win() {
         const DAY: i64 = 24 * 3600;
-        let order = provider_order(None);
+        let order = provider_order(Some("limusic,lrclib"));
         let due = |l: &Lyrics, age| recheck_due(l, age, &order, false);
         // Limusic's own: by revision, after a day.
         let ours = cached("limusic", true);
@@ -2790,6 +2795,10 @@ mod tests {
         let theirs = cached("lrclib", false);
         assert_eq!(due(&theirs, 6 * DAY), None);
         assert_eq!(due(&theirs, 7 * DAY + 1), Some(Recheck::Ask));
+        // Fresh default has Limusic disabled, so nothing phones lyrics.limusic.app.
+        let default_order = provider_order(None);
+        assert_eq!(recheck_due(&ours, 9 * DAY, &default_order, false), None);
+        assert_eq!(recheck_due(&theirs, 9 * DAY, &default_order, false), None);
         // Another source pinned (picked by hand, or nudged) is never touched, whatever its age.
         let pinned = Lyrics { pinned: true, ..cached("lrclib", true) };
         assert_eq!(due(&pinned, 400 * DAY), None);
@@ -2982,14 +2991,18 @@ mod tests {
     #[test]
     fn limusic_holds_no_source_back() {
         let slots = |s| start_slots(provider_order(s));
-        assert_eq!(slots(None)[..3], [("limusic", 0), ("unison", 0), ("lyricsplus", 1)]);
+        assert_eq!(slots(None), [("youtube", 0)]);
+        assert_eq!(
+            slots(Some("limusic,unison,lyricsplus")),
+            [("limusic", 0), ("unison", 0), ("lyricsplus", 1)]
+        );
         // Lower down it shares the slot of the source after it; switched off it isn't asked.
         assert_eq!(
-            slots(Some("unison,limusic,lyricsplus"))[..3],
+            slots(Some("unison,limusic,lyricsplus")),
             [("unison", 0), ("limusic", 1), ("lyricsplus", 1)]
         );
         assert_eq!(
-            slots(Some("-limusic,unison,lyricsplus"))[..2],
+            slots(Some("-limusic,unison,lyricsplus")),
             [("unison", 0), ("lyricsplus", 1)]
         );
     }
@@ -3017,16 +3030,23 @@ mod tests {
         };
         let plain = req("FkxEE7wZ83c", false);
         for p in ["unison", "lyricsplus"] {
-            assert!(hint_due(&lyrics(p, true), true, &plain), "{p}");
+            assert!(hint_due(&lyrics(p, true), true, true, &plain), "{p}");
+            assert!(!hint_due(&lyrics(p, true), true, false, &plain), "opt-out by default: {p}");
         }
-        assert!(!hint_due(&lyrics("lrcred", true), true, &plain), "its terms want a link back");
-        assert!(!hint_due(&lyrics("lrclib", true), true, &plain));
-        assert!(!hint_due(&lyrics("limusic", true), true, &plain), "its own answer");
-        assert!(!hint_due(&lyrics("unison", false), true, &plain), "no words");
-        assert!(!hint_due(&lyrics("unison", true), false, &plain), "Limusic switched off");
-        assert!(!hint_due(&lyrics("unison", true), true, &req("FkxEE7wZ83c", true)), "search");
+        assert!(
+            !hint_due(&lyrics("lrcred", true), true, true, &plain),
+            "its terms want a link back"
+        );
+        assert!(!hint_due(&lyrics("lrclib", true), true, true, &plain));
+        assert!(!hint_due(&lyrics("limusic", true), true, true, &plain), "its own answer");
+        assert!(!hint_due(&lyrics("unison", false), true, true, &plain), "no words");
+        assert!(!hint_due(&lyrics("unison", true), false, true, &plain), "Limusic switched off");
+        assert!(
+            !hint_due(&lyrics("unison", true), true, true, &req("FkxEE7wZ83c", true)),
+            "search"
+        );
         let local = req(&format!("{}/music/a.flac", crate::local::SONG_PREFIX), false);
-        assert!(!hint_due(&lyrics("unison", true), true, &local), "local file");
+        assert!(!hint_due(&lyrics("unison", true), true, true, &local), "local file");
     }
 
     #[test]

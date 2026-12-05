@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,7 @@ const REGISTRY_URLS: [&str; 2] = [
 const BUNDLED: &str = include_str!("../../cipher_configs.json");
 /// Rate-limit for self-heal re-fetches (context/05 §refreshAfterStreamRejection).
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+const MAX_REGISTRY_BYTES: usize = 512 * 1024;
 
 /// One validated player config, keyed by player hash (and by each of its aliases).
 #[derive(Debug, Clone)]
@@ -135,6 +136,7 @@ fn serialize_table(entries: &HashMap<String, PlayerConfig>) -> Option<String> {
 pub struct PlayerConfigStore {
     entries: RwLock<HashMap<String, PlayerConfig>>,
     epoch: AtomicU64,
+    remote_enabled: AtomicBool,
     cache_file: PathBuf,
     /// Serializes refreshes and holds the last-refresh instant for rate-limiting.
     last_refresh: AsyncMutex<Option<Instant>>,
@@ -153,9 +155,18 @@ impl PlayerConfigStore {
         PlayerConfigStore {
             entries: RwLock::new(entries),
             epoch: AtomicU64::new(0),
+            remote_enabled: AtomicBool::new(true),
             cache_file,
             last_refresh: AsyncMutex::new(None),
         }
+    }
+
+    pub fn set_remote_enabled(&self, enabled: bool) {
+        self.remote_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_remote_enabled(&self) -> bool {
+        self.remote_enabled.load(Ordering::Relaxed)
     }
 
     pub fn get(&self, hash: &str) -> Option<PlayerConfig> {
@@ -175,6 +186,10 @@ impl PlayerConfigStore {
     /// the same thing (the table may be behind YouTube) and neither should be able to hammer two
     /// third-party endpoints.
     pub async fn refresh_rate_limited(&self) -> bool {
+        if !self.is_remote_enabled() {
+            tracing::debug!("player config remote registry fetch disabled");
+            return false;
+        }
         let mut last = self.last_refresh.lock().await;
         if let Some(t) = *last {
             if t.elapsed() < REFRESH_COOLDOWN {
@@ -189,7 +204,12 @@ impl PlayerConfigStore {
     async fn fetch_and_merge(&self) -> bool {
         let mut incoming: HashMap<String, PlayerConfig> = HashMap::new();
         for url in REGISTRY_URLS {
-            let text = match crate::http::client().get(url).send().await {
+            let text = match crate::http::client()
+                .get(url)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+            {
                 Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
                 Ok(r) => {
                     tracing::debug!(url, status = %r.status(), "player config registry unavailable");
@@ -200,6 +220,10 @@ impl PlayerConfigStore {
                     continue;
                 }
             };
+            if text.len() > MAX_REGISTRY_BYTES {
+                tracing::warn!(url, bytes = text.len(), "player config registry exceeded size cap");
+                continue;
+            }
             let parsed = parse_table(&text);
             if parsed.is_empty() {
                 continue;
@@ -305,5 +329,17 @@ mod tests {
     fn ignores_junk() {
         assert!(parse_table("[]").is_empty());
         assert!(parse_table("not json").is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_refresh_respects_toggle() {
+        let dir = std::env::temp_dir().join("limusic-cipher-toggle-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let store = PlayerConfigStore::new(&dir);
+        assert!(store.is_remote_enabled());
+        store.set_remote_enabled(false);
+        assert!(!store.is_remote_enabled());
+        assert!(!store.refresh_rate_limited().await);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

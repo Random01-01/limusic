@@ -296,7 +296,7 @@ pub async fn get_queue(state: St<'_>) -> Result<serde_json::Value, String> {
 /// `visitor_data`) and internal blobs (`queue_json`, `queue_index`, `queue_position`) never cross
 /// into the webview: they'd otherwise ship the login credential to the renderer on every open, and
 /// the webview can't overwrite them either.
-const UI_SETTINGS: [&str; 34] = [
+const UI_SETTINGS: [&str; 37] = [
     "volume",
     "proxy",
     "quality",
@@ -319,6 +319,7 @@ const UI_SETTINGS: [&str; 34] = [
     "update_channel",
     "lyrics_providers",
     "lyrics_prefer_words",
+    "lyrics_send_hints",
     "music_videos",
     "videos_first",
     "ambient_light",
@@ -331,6 +332,8 @@ const UI_SETTINGS: [&str; 34] = [
     "crossfade",
     "crossfade_secs",
     "locale",
+    "keep_login_webview_session",
+    "cipher_remote_registry",
 ];
 
 /// Resolve the music video for `video_id` and hand back a `limusicvideo://` URL the player view
@@ -565,6 +568,11 @@ pub async fn set_setting(
     // songs never played. Songs whose source was picked by hand keep it.
     if key == "lyrics_providers" || key == "lyrics_prefer_words" {
         state.db.clear_lyrics_cache();
+    }
+    if key == "cipher_remote_registry" {
+        if let Some(cfg) = app.try_state::<Arc<crate::cipher::PlayerConfigStore>>() {
+            cfg.set_remote_enabled(value != "false");
+        }
     }
     // Hand the frame back to the compositor (or take it again). macOS is not on this path: its
     // titlebar style is fixed at window creation, so the setting is hidden there.
@@ -3471,7 +3479,7 @@ pub async fn release_notes() -> Result<Vec<ReleaseNote>, String> {
         prerelease: bool,
     }
     let releases: Vec<GhRelease> = crate::http::client()
-        .get("https://api.github.com/repos/SimoHypers/limusic/releases?per_page=20")
+        .get("https://api.github.com/repos/Random01-01/limusic/releases?per_page=20")
         .header("User-Agent", concat!("Limusic/", env!("CARGO_PKG_VERSION")))
         .header("Accept", "application/vnd.github+json")
         .timeout(std::time::Duration::from_secs(15))
@@ -3510,28 +3518,13 @@ pub async fn release_notes() -> Result<Vec<ReleaseNote>, String> {
 /// Reads the same `Env::appimage` the updater plugin decides on, so the two cannot disagree.
 #[tauri::command]
 pub fn can_self_update(app: tauri::AppHandle) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use tauri::Manager;
-        app.env().appimage.is_some()
-    }
-    // Windows runs the NSIS installer and macOS swaps the .app bundle; both work however the app
-    // was installed.
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = app;
-        true
-    }
+    let _ = app;
+    false
 }
 
-/// The beta channel's manifest. `beta` is a permanent prerelease holding nothing but this file, and
-/// the release workflows move it to the newest release candidate, or to the newest release once that
-/// is ahead, so the URL never changes.
-const BETA_MANIFEST: &str =
-    "https://github.com/SimoHypers/limusic/releases/download/beta/latest.json";
-
-/// What the updater plugin's own `check` command returns, so the UI can wrap it in the plugin's
-/// `Update` class and install it the usual way.
+/// What the updater plugin's own `check` command returned; kept for API compatibility while
+/// auto-updates are disabled in this personal fork.
+#[allow(dead_code)]
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BetaUpdate {
@@ -3543,43 +3536,10 @@ pub struct BetaUpdate {
     raw_json: serde_json::Value,
 }
 
-/// The updater plugin's `check()`, pointed at the beta manifest. The plugin takes its endpoint from
-/// tauri.conf.json and its JS `check` has no way to pass another, so this mirrors its `check`
-/// command (tauri-plugin-updater 2.10.1, `commands.rs`) with the endpoint swapped. The `Update` goes
-/// into the same resource table, which is what lets the plugin's `downloadAndInstall` find it.
-///
-/// Any different version counts, same as `allowDowngrades` on stable: the pointer only moves forward
-/// by itself, so a lower version there is a beta rollback somebody made on purpose.
 #[tauri::command]
 pub async fn check_beta_update(webview: tauri::Webview) -> Result<Option<BetaUpdate>, String> {
-    use tauri::Manager;
-    use tauri_plugin_updater::UpdaterExt;
-    // GitHub's edge caches the download redirect for up to an hour (it carries a one-hour signed
-    // link), so for that long after the pointer moves the bare URL can still name the old manifest
-    // and a beta install is told it is up to date. A query GitHub ignores makes each check its own
-    // cache entry: 1.4.0-rc.5's swap served rc.4 for ~35 minutes without it.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let url = tauri::Url::parse(&format!("{BETA_MANIFEST}?t={now}")).map_err(|e| e.to_string())?;
-    let update = webview
-        .updater_builder()
-        .endpoints(vec![url])
-        .map_err(|e| e.to_string())?
-        .version_comparator(|current, remote| remote.version != current)
-        .build()
-        .map_err(|e| e.to_string())?
-        .check()
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(update.map(|u| BetaUpdate {
-        current_version: u.current_version.clone(),
-        version: u.version.clone(),
-        body: u.body.clone(),
-        raw_json: u.raw_json.clone(),
-        rid: webview.resources_table().add(u),
-    }))
+    let _ = webview;
+    Ok(None)
 }
 
 /// Open a link from the UI in the real browser. An `<a href>` inside the webview would navigate

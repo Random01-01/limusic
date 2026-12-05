@@ -40,6 +40,7 @@ mod orchestrator;
 mod potoken;
 mod preview;
 mod romanize;
+mod secrets;
 mod session;
 mod spotify;
 mod state;
@@ -985,7 +986,6 @@ pub fn run() {
                 .body(webview::HARNESS_HTML.as_bytes())
                 .expect("static harness response")
         })
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         // Folder picker for the local-music library (local.rs).
         .plugin(tauri_plugin_dialog::init())
@@ -1184,6 +1184,10 @@ pub fn run() {
 
             // Phase 2 extraction stack: cipher + PoToken hidden webviews behind the orchestrator.
             let config = Arc::new(PlayerConfigStore::new(&data_dir));
+            config.set_remote_enabled(
+                db.get_setting("cipher_remote_registry").as_deref() != Some("false"),
+            );
+            app.manage(config.clone());
             let cipher = Arc::new(CipherDeobfuscator::new(handle.clone(), &data_dir, config));
             let potoken = Arc::new(PoTokenGenerator::new(db.clone()));
             let orchestrator = Arc::new(Orchestrator::new(
